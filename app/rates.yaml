@@ -1,0 +1,8 @@
+# Made-up reference rates: units of each currency per 1 USD. Not real market data.
+usd_rates:
+  USD: 1.0
+  CAD: 1.372
+  EUR: 0.921
+  GBP: 0.788
+  INR: 83.45
+  SAR: 3.75

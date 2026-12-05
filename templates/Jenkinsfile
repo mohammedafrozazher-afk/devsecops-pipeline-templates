@@ -1,0 +1,69 @@
+// The same gates as .github/workflows/devsecops.yml, for teams on Jenkins.
+// Needs an agent with Docker and Python 3.12. Stages run in parallel where they can.
+
+pipeline {
+  agent any
+  options { timestamps(); timeout(time: 30, unit: 'MINUTES'); disableConcurrentBuilds() }
+  environment {
+    IMAGE = "fx-quote:${env.GIT_COMMIT?.take(12) ?: 'local'}"
+    TRIVY_IMAGE = 'aquasec/trivy:0.58.1'
+    GITLEAKS_IMAGE = 'zricethezav/gitleaks:v8.21.2'
+  }
+
+  stages {
+    stage('Set up') {
+      steps {
+        sh 'python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt -r requirements-dev.txt'
+      }
+    }
+
+    stage('Checks') {
+      parallel {
+        stage('Lint and test') {
+          steps { sh '. .venv/bin/activate && ruff check . && python -m pytest -q --junitxml=reports/junit.xml' }
+          post { always { junit 'reports/junit.xml' } }
+        }
+        stage('SAST (Bandit)') {
+          steps { sh '. .venv/bin/activate && bandit -r app -ll' }
+        }
+        stage('Secrets (gitleaks)') {
+          steps { sh 'docker run --rm -v "$WORKSPACE:/repo" $GITLEAKS_IMAGE detect --source /repo --redact' }
+        }
+        stage('Dependencies (pip-audit)') {
+          steps { sh '. .venv/bin/activate && pip-audit -r requirements.txt --strict' }
+        }
+      }
+    }
+
+    stage('Build and scan image') {
+      steps {
+        sh 'docker build -t $IMAGE .'
+        sh '''docker run --rm -v /var/run/docker.sock:/var/run/docker.sock $TRIVY_IMAGE image \
+                --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress $IMAGE'''
+        sh 'docker run --rm -v "$WORKSPACE:/src" $TRIVY_IMAGE config --severity HIGH,CRITICAL --exit-code 1 /src'
+        sh '''docker run --rm -v /var/run/docker.sock:/var/run/docker.sock $TRIVY_IMAGE image \
+                --format spdx-json --output /dev/stdout $IMAGE > sbom.spdx.json'''
+        archiveArtifacts artifacts: 'sbom.spdx.json', fingerprint: true
+      }
+    }
+
+    stage('Approve production deploy') {
+      when { branch 'main' }
+      steps {
+        timeout(time: 4, unit: 'HOURS') {
+          input message: "Deploy ${env.IMAGE} to production?", submitter: 'release-approvers'
+        }
+      }
+    }
+
+    stage('Deploy') {
+      when { branch 'main' }
+      steps { echo "Simulated deploy of ${env.IMAGE}: push to the registry and roll out here." }
+    }
+  }
+
+  post {
+    failure { echo 'A security or quality gate failed: see the stage log above.' }
+    always { cleanWs() }
+  }
+}
